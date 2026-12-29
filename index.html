@@ -1970,7 +1970,7 @@ async function share(text,title,msgId){
   if(navigator.share){try{await navigator.share({title,text});return}catch(e){if(e&&e.name==="AbortError")return}}
   copy(text,msgId);
 }
-function go(t){UI.tab=t;try{if(t!=="settings")localStorage.setItem("kz-tab",t)}catch(e){}render();window.scrollTo({top:0});if(t==="week")toToday()}
+function go(t){UI.tab=t;try{if(t!=="settings")localStorage.setItem("kz-tab",t)}catch(e){}render();window.scrollTo({top:0});if(t==="week")toToday();if((t==="week"||t==="recipes")&&MIKE.connected)mikeRefresh(true,true)}
 /* the menu opens on today's card, right under the top bar */
 function toToday(){UI.day=(new Date().getDay()+6)%7;render();scrollTo({top:0});return;requestAnimationFrame(()=>{const d=document.querySelector(".day.today"),tb=document.getElementById("topbar");if(!d||!tb||!entries(S.plan.week).length)return;
   const under=(parseFloat(getComputedStyle(tb).top)||0)+tb.offsetHeight+8;const y=d.getBoundingClientRect().top+scrollY-under;if(y>40)scrollTo({top:y})})}
@@ -2074,6 +2074,7 @@ document.body.addEventListener("click",e=>{
     case "mikeRefresh":mikeRefresh();break;
     case "mikeDisconnect":mikeDisconnect();break;
     case "mikeToggle":UI.mikeOpen=!UI.mikeOpen;render();break;
+    case "mikeDismissNotice":MIKE.notice="";render();break;
     case "mikeApply":mikeApply();break;
     case "mikeRestore":mikeRestore();break;
     case "backupSave":backupSave();break;
@@ -2235,7 +2236,7 @@ document.body.addEventListener("input",e=>{
 document.body.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.id==="exItem")app.querySelector('[data-a="addExtra"]').click();if(e.key==="Enter"&&e.target.id==="pickQ")e.target.blur();if(e.key==="Enter"&&e.target.id==="webQ"&&UI.busy!=="web"){e.target.blur();webSearch(false)}});
 
 /* ---------- Private menu exchange (GitHub Contents API) ---------- */
-const MIKE={token:"",repo:"",connected:false,busy:false,remembered:false,proposal:null,sha:null,last:"",shared:false,msg:"",timer:null};
+const MIKE={token:"",repo:"",connected:false,busy:false,remembered:false,proposal:null,notice:"",sha:null,last:"",shared:false,msg:"",timer:null};
 const MIKE_API="https://api.github.com/repos/";
 const mikeRepoOK=s=>/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(s)&&!s.endsWith("/.")&&!s.endsWith("/..");
 const mikeString=(s,n=200)=>typeof s==="string"?s.trim().slice(0,n):"";
@@ -2283,7 +2284,7 @@ async function mikeVaultLoad(){
   return{repo:v.repo,token};
 }
 function mikeDefaultRepo(){return lsGet("kz-mike-repo")||(/\.github\.io$/i.test(location.hostname)?location.hostname.replace(/\.github\.io$/i,"")+"/Menu_products_private":"")}
-function mikeRender(){if((UI.tab==="settings"||UI.tab==="week")&&!UI.editor&&!UI.sheet)render()}
+function mikeRender(){if((UI.tab==="settings"||UI.tab==="week"||UI.tab==="recipes")&&!UI.editor&&!UI.sheet)render()}
 async function mikeResume(){
   try{const info=await mikeVaultLoad();if(!info||MIKE.busy||MIKE.connected)return;MIKE.remembered=true;await mikeStart(info.repo,info.token,true,true)}catch(e){/* Private browsing/storage denial never blocks local app. */}
 }
@@ -2297,11 +2298,36 @@ function mikeSettings(){
     '<div class="field"><label for="mikeRepo">Закрытый репозиторий</label><input id="mikeRepo" type="text" autocapitalize="none" spellcheck="false" value="'+esc(repo)+'" placeholder="owner/private-repository"><p class="muted small">Без точки и слеша в конце.</p></div><div class="field"><label for="mikeToken">Ключ GitHub с доступом только к этому репозиторию</label><input id="mikeToken" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Fine-grained token"></div><label class="row small" style="margin:8px 0"><input id="mikeRemember" type="checkbox"> Запомнить на этом устройстве</label><p class="muted small">Если включить, ключ хранится зашифрованным в локальном хранилище браузера. Используйте на личном устройстве. Ключ можно удалить в любой момент.</p><button class="btn primary" data-a="mikeConnect">Подключить</button>'+(MIKE.remembered?'<button class="btn ghost" data-a="mikeDisconnect">Удалить запомненный ключ</button>':""))+
     '<p class="muted small">Передаются только копия рецептов и план питания, даже если коллекция пока пуста. Настройки ИИ, возраст, вес и покупки не передаются. Предложение Майка не заменяет меню без вашего выбора.</p></div></div>';
 }
+
+function mikeAppliedIDs(){try{const a=JSON.parse(lsGet("kz-mike-applied-list")||"[]");return [...new Set([...(Array.isArray(a)?a.filter(x=>typeof x==="string"):[]),lsGet("kz-mike-applied")].filter(Boolean))].slice(-1000)}catch{return [lsGet("kz-mike-applied")].filter(Boolean)}}
+function mikeIsApplied(id){return mikeAppliedIDs().includes(id)}
+function mikeMarkApplied(id){lsSet("kz-mike-applied-list",JSON.stringify([...new Set([...mikeAppliedIDs(),id])].slice(-1000)));lsSet("kz-mike-applied",id)}
+function mikeWeekStart(){const d=new Date();d.setDate(d.getDate()-(d.getDay()+6)%7);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-")}
+function mikeIsAppend(p){return p.mode==="append"||p.mode==="recipes"}
+function mikeAutoAppend(p,manual=false){
+  if(mikeIsApplied(p.id)||!mikeIsAppend(p))return false;
+  if(!manual&&(UI.editor||UI.sheet||UI.preview||(p.mode==="append"&&p.weekStart!==mikeWeekStart())))return false;
+  const d=mikeBuild(p);
+  const base=isExample?[]:S.recipes;
+  const week=clean(isExample?{}:(S.plan.week||{}));let added=0;
+  if(p.mode==="append"){for(const [k,list] of Object.entries(d.week)){const old=week[k]||(week[k]=[]);for(const e of list){if(!old.some(x=>x.id===e.id)){old.push(e);added++}}}}
+  const recipes=d.recipes.filter(r=>!base.some(x=>x.id===r.id)).map(r=>({...r,created:Date.now()}));
+  const plan={...S.plan,...(isExample?{checks:{},home:{},extras:[],packs:{},removed:{}}:{}),week};
+  const next={...S,recipes:[...base,...recipes],plan};
+  /* Persist first. A failed write cannot silently consume a proposal. */
+  localStorage.setItem("kz-state",JSON.stringify(next));
+  undoable("Блюда Майка добавлены");S=next;isExample=false;
+  mikeMarkApplied(p.id);
+  if(store.mode==="db"){for(const r of recipes)saveRecipe(r);savePlan()}else mikeQueue();
+  MIKE.notice="Майк добавил "+recipes.length+" новых рецептов"+(p.mode==="append"?" и "+added+" блюд в меню.":".");
+  return true;
+}
+
 function mikeSnapshot(){
-  if(isExample)return{recipes:[],plan:{people:1,week:{}}};
+  if(isExample)return{recipes:[],plan:{people:1,week:{}},appliedProposals:mikeAppliedIDs()};
   const recipes=S.recipes.map(r=>({id:r.id,name:r.name,servings:r.servings,dish:r.dish||"",source:mikeSource(r.source),meals:(r.meals||[]).filter(m=>["b","l","d"].includes(m)),ingredients:(r.ingredients||[]).map(i=>({name:i.name,qty:i.qty??null,unit:i.unit,cat:i.cat,pantry:!!i.pantry,gpp:i.gpp??null,per100:i.per100?{kcal:i.per100.kcal,p:i.per100.p,f:i.per100.f,c:i.per100.c}:null}))}));
   const week={};for(const [k,list] of Object.entries(S.plan.week||{})){if(/^[0-6]-[bld]$/.test(k)&&Array.isArray(list))week[k]=list.map(e=>({rid:e.rid,servings:e.servings}));}
-  return{recipes,plan:{people:S.plan.people||1,week}};
+  return{recipes,plan:{people:S.plan.people||1,week},appliedProposals:mikeAppliedIDs()};
 }
 function mikeDevice(){let id=lsGet("kz-mike-device");if(!id){id=crypto.randomUUID();lsSet("kz-mike-device",id)}return id}
 async function mikeConnect(){
@@ -2317,7 +2343,7 @@ async function mikeStart(repo,token,remember,automatic){
   try{
     await mikeCheckPrivate();const r=await mikeRead("owner-state.json");
     if(r.value.app!=="korzina-owner"||r.value.v!==1)throw Error("Репозиторий не подготовлен для меню.");
-    MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan}):"";lsSet("kz-mike-repo",repo);MIKE.connected=true;
+    MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan,appliedProposals:r.value.appliedProposals||[]}):"";lsSet("kz-mike-repo",repo);MIKE.connected=true;
     MIKE.msg=MIKE.shared?"Коллекция подключена.":"Подключено. Нажмите «Синхронизировать мою коллекцию», даже если рецептов пока нет.";
     if(!automatic){
       try{
@@ -2345,7 +2371,7 @@ async function mikeUpload(explicit=false){
 }
 function mikeQueue(){if(!MIKE.token||!MIKE.shared)return;clearTimeout(MIKE.timer);MIKE.timer=setTimeout(()=>{if(MIKE.busy){mikeQueue();return}mikeUpload()},1500)}
 function mikeBuild(p){
-  if(!p||p.app!=="korzina-mike"||p.v!==1||typeof p.id!=="string"||!(/^[A-Za-z0-9_-]{1,80}$/.test(p.id))||!/^\d{4}-\d{2}-\d{2}$/.test(p.weekStart||"")||!Array.isArray(p.newRecipes)||p.newRecipes.length>30||!Array.isArray(p.plan)||p.plan.length>63||!p.plan.length)throw Error("Меню Майка имеет неизвестный формат.");
+  if(!p||p.app!=="korzina-mike"||p.v!==1||typeof p.id!=="string"||!(/^[A-Za-z0-9_-]{1,80}$/.test(p.id))||!/^\d{4}-\d{2}-\d{2}$/.test(p.weekStart||"")||!Array.isArray(p.newRecipes)||p.newRecipes.length>30||!Array.isArray(p.plan)||p.plan.length>63||(!p.plan.length&&p.mode!=="recipes"))throw Error("Меню Майка имеет неизвестный формат.");
   const known=new Map(S.recipes.map(r=>[r.id,r]));const incoming=new Map();const recipes=[];
   for(const x of p.newRecipes){
     if(!x||typeof x.key!=="string"||!/^new-[A-Za-z0-9_-]{1,60}$/.test(x.key)||incoming.has(x.key)||known.has(x.key)||!mikeString(x.name)||!mikeNum(x.servings,1,30)||!Array.isArray(x.ingredients)||!x.ingredients.length||x.ingredients.length>40)throw Error("Некорректный новый рецепт.");
@@ -2359,42 +2385,49 @@ function mikeBuild(p){
     if(known.has(r.id))incoming.set(x.key,known.get(r.id));else{incoming.set(x.key,r);recipes.push(r)}
   }
   const week={},names={};
-  for(const x of p.plan){if(!x||!Number.isInteger(x.day)||x.day<0||x.day>6||!["b","l","d"].includes(x.meal)||!mikeNum(x.servings,1,30))throw Error("Некорректная порция или день меню.");
+  for(const [index,x] of p.plan.entries()){if(!x||!Number.isInteger(x.day)||x.day<0||x.day>6||!["b","l","d"].includes(x.meal)||!mikeNum(x.servings,1,30))throw Error("Некорректная порция или день меню.");
     const r=known.get(x.recipe)||incoming.get(x.recipe);if(!r)throw Error("Некоторые рецепты отсутствуют в вашей коллекции. Обновите снимок.");
-    const k=x.day+"-"+x.meal;(week[k]||(week[k]=[])).push({id:uid(),rid:r.id,servings:x.servings});(names[k]||(names[k]=[])).push(r.name+" · "+x.servings+" порц.");
+    const k=x.day+"-"+x.meal;(week[k]||(week[k]=[])).push({id:mikeIsAppend(p)?"mike-item-"+p.id+"-"+index:uid(),rid:r.id,servings:x.servings});(names[k]||(names[k]=[])).push(r.name+" · "+x.servings+" порц.");
   }
   return{recipes,week,names};
 }
-async function mikeRefresh(standalone=true){
+async function mikeRefresh(standalone=true,quiet=false){
   if(!MIKE.token||(standalone&&MIKE.busy))return;
   if(standalone)MIKE.busy=true;
-  try{const r=await mikeRead("mike-menu.json"),p=r.value;
-    if(p.app==="korzina-mike"&&p.v===1&&p.status==="empty")MIKE.proposal=null;
-    else{mikeBuild(p);MIKE.proposal=p}
-    if(standalone)MIKE.msg=MIKE.proposal?"Меню Майка готово к просмотру.":"Новых предложений пока нет.";
-  }catch(e){MIKE.proposal=null;if(standalone)MIKE.msg=e.message||"Не удалось получить меню."}
-  finally{if(standalone){MIKE.busy=false;if(UI.tab==="week"||UI.tab==="settings")render()}}
+  let changed=false;const oldId=MIKE.proposal?.id||"";
+  try{
+    const r=await mikeRead("mike-menu.json"),root=r.value;
+    const list=root.app==="korzina-mike"&&root.v===2&&Array.isArray(root.proposals)&&root.proposals.length<=100?root.proposals:root.app==="korzina-mike"&&root.v===1&&root.status==="empty"?[]:[root];
+    MIKE.proposal=null;
+    for(const p of list){
+      if(!p||mikeIsApplied(p.id))continue;
+      try{mikeBuild(p);if(mikeAutoAppend(p)){changed=true;continue}MIKE.proposal=p}catch(e){if(!quiet)MIKE.msg=e.message||"Не удалось обработать одно из предложений."}
+    }
+    changed=changed||oldId!==(MIKE.proposal?.id||"");
+    if(standalone&&!quiet)MIKE.msg=changed&&MIKE.notice?MIKE.notice:MIKE.proposal?"Меню Майка готово к просмотру.":"Новых предложений пока нет.";
+  }catch(e){if(standalone&&!quiet)MIKE.msg=e.message||"Не удалось получить меню."}
+  finally{if(standalone){MIKE.busy=false;if(!quiet||changed)mikeRender()}}
 }
 function mikeBanner(){
-  const p=MIKE.proposal;if(!p||lsGet("kz-mike-applied")===p.id)return !MIKE.connected&&lsGet("kz-mike-repo")?'<div class="row" style="margin:8px 0"><button class="btn sm" data-a="mikeSettingsOpen">Подключить Майка и проверить меню</button></div>':"";
+  const p=MIKE.proposal;if(!p||mikeIsApplied(p.id))return MIKE.notice?'<div class="banner"><span>'+esc(MIKE.notice)+'</span><button class="btn sm ghost" data-a="mikeDismissNotice">ОК</button></div>':!MIKE.connected&&lsGet("kz-mike-repo")?'<div class="row" style="margin:8px 0"><button class="btn sm" data-a="mikeSettingsOpen">Подключить Майка и проверить меню</button></div>':"";
   let d;try{d=mikeBuild(p)}catch{return""}
   const days=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"];
-  const details=UI.mikeOpen?'<div class="small" style="margin-top:10px">'+days.map((day,i)=>'<div style="margin:8px 0"><b>'+day+'</b> '+["b","l","d"].flatMap(k=>(d.names[i+"-"+k]||[]).map(n=>esc((MEAL_NAME[k]||k)+": "+n))).join(" · ")+'</div>').join("")+'</div><button class="btn primary" data-a="mikeApply">Заменить меню недели</button><p class="muted small">Рецепты сохранятся. Предыдущее меню останется в резерве.</p>':"";
+  const details=UI.mikeOpen?'<div class="small" style="margin-top:10px">'+days.map((day,i)=>'<div style="margin:8px 0"><b>'+day+'</b> '+["b","l","d"].flatMap(k=>(d.names[i+"-"+k]||[]).map(n=>esc((MEAL_NAME[k]||k)+": "+n))).join(" · ")+'</div>').join("")+'</div><button class="btn primary" data-a="mikeApply">'+(mikeIsAppend(p)?"Добавить в текущее меню":"Заменить меню недели")+'</button><p class="muted small">Рецепты сохранятся. Предыдущее меню останется в резерве.</p>':"";
   return '<div class="card" style="margin:12px 0"><b>Меню от Майка · с '+esc(p.weekStart)+'</b><p class="muted small">'+esc(mikeString(p.note,500))+'</p><button class="btn sm" data-a="mikeToggle">'+(UI.mikeOpen?"Свернуть":"Посмотреть")+'</button>'+details+'</div>';
 }
 function mikeApply(){
-  const p=MIKE.proposal;if(!p||lsGet("kz-mike-applied")===p.id)return;
+  const p=MIKE.proposal;if(!p||mikeIsApplied(p.id))return;if(mikeIsAppend(p)){try{mikeAutoAppend(p,true);MIKE.proposal=null;UI.mikeOpen=false;render()}catch(e){MIKE.msg=e.message;render()}return}
   let d;try{d=mikeBuild(p);localStorage.setItem("kz-mike-prev",JSON.stringify({week:isExample?{}:S.plan.week,checks:isExample?{}:S.plan.checks}));}catch(e){MIKE.msg=e.message||"Не удалось сохранить резервную копию.";render();return}
   if(isExample){isExample=false;S.recipes=[];S.plan.week={};S.plan.checks={}}else materialize();undoable("Меню Майка применено");
   for(const r of d.recipes){r.created=Date.now();S.recipes.push(r);saveRecipe(r)}
-  S.plan.week=d.week;S.plan.checks={};S.plan.removed={};lsSet("kz-mike-applied",p.id);UI.mikeOpen=false;savePlan();render();
+  S.plan.week=d.week;S.plan.checks={};S.plan.removed={};mikeMarkApplied(p.id);UI.mikeOpen=false;savePlan();render();
 }
 function mikeRestore(){
   try{const raw=lsGet("kz-mike-prev");if(!raw)return;const p=JSON.parse(raw);if(!p.week||typeof p.week!=="object")return;undoable("Предыдущее меню восстановлено");S.plan.week=p.week;S.plan.checks=p.checks||{};S.plan.removed={};lsSet("kz-mike-applied","");savePlan();render()}catch{MIKE.msg="Не удалось восстановить меню.";render()}
 }
 async function mikeDisconnect(){clearTimeout(MIKE.timer);MIKE.connected=false;MIKE.token="";MIKE.proposal=null;MIKE.shared=false;MIKE.sha=null;MIKE.last="";MIKE.msg="Отключено. Данные на устройстве не изменены.";try{await mikeVaultOp("delete");MIKE.remembered=false}catch(e){MIKE.msg+=" Не удалось удалить сохранённый ключ. Сбросьте данные сайта или отзовите ключ в GitHub."}render()}
-addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh();mikeQueue()}});
-setInterval(()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh();mikeQueue()}},15*60*1000);
+addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh(true,true);mikeQueue()}});
+setInterval(()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh(true,true);mikeQueue()}},30*1000);
 
 boot();
 mikeResume();
