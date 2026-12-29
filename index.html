@@ -2296,7 +2296,7 @@ function mikeSettings(){
     (active?'<p class="small"><b>Подключено к закрытому хранилищу.</b>'+(MIKE.remembered?' Ключ запомнен на этом устройстве.':'')+'</p><div class="row"><button class="btn primary" data-a="mikeShare"'+disabled+'>Синхронизировать мою коллекцию</button><button class="btn" data-a="mikeRefresh"'+disabled+'>Проверить меню</button></div><button class="btn ghost" data-a="mikeDisconnect"'+disabled+'>Отключить и удалить ключ</button>':
     MIKE.busy?'<p class="small">Подключаюсь к GitHub…</p>':
     '<div class="field"><label for="mikeRepo">Закрытый репозиторий</label><input id="mikeRepo" type="text" autocapitalize="none" spellcheck="false" value="'+esc(repo)+'" placeholder="owner/private-repository"><p class="muted small">Без точки и слеша в конце.</p></div><div class="field"><label for="mikeToken">Ключ GitHub с доступом только к этому репозиторию</label><input id="mikeToken" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Fine-grained token"></div><label class="row small" style="margin:8px 0"><input id="mikeRemember" type="checkbox"> Запомнить на этом устройстве</label><p class="muted small">Если включить, ключ хранится зашифрованным в локальном хранилище браузера. Используйте на личном устройстве. Ключ можно удалить в любой момент.</p><button class="btn primary" data-a="mikeConnect">Подключить</button>'+(MIKE.remembered?'<button class="btn ghost" data-a="mikeDisconnect">Удалить запомненный ключ</button>':""))+
-    '<p class="muted small">Передаются только копия рецептов и план питания, даже если коллекция пока пуста. Настройки ИИ, возраст, вес и покупки не передаются. Предложение Майка не заменяет меню без вашего выбора.</p></div></div>';
+    '<p class="muted small">Передаются копия рецептов, план питания и только текущий список «к покупке» (без уже купленных и отмеченных дома продуктов). История покупок, адрес и настройки ИИ, возраст, вес не передаются. Полная замена меню требует вашего выбора.</p></div></div>';
 }
 
 function mikeAppliedIDs(){try{const a=JSON.parse(lsGet("kz-mike-applied-list")||"[]");return [...new Set([...(Array.isArray(a)?a.filter(x=>typeof x==="string"):[]),lsGet("kz-mike-applied")].filter(Boolean))].slice(-1000)}catch{return [lsGet("kz-mike-applied")].filter(Boolean)}}
@@ -2324,10 +2324,11 @@ function mikeAutoAppend(p,manual=false){
 }
 
 function mikeSnapshot(){
-  if(isExample)return{recipes:[],plan:{people:1,week:{}},appliedProposals:mikeAppliedIDs()};
+  if(isExample)return{recipes:[],plan:{people:1,week:{}},appliedProposals:mikeAppliedIDs(),shoppingList:[]};
   const recipes=S.recipes.map(r=>({id:r.id,name:r.name,servings:r.servings,dish:r.dish||"",source:mikeSource(r.source),meals:(r.meals||[]).filter(m=>["b","l","d"].includes(m)),ingredients:(r.ingredients||[]).map(i=>({name:i.name,qty:i.qty??null,unit:i.unit,cat:i.cat,pantry:!!i.pantry,gpp:i.gpp??null,per100:i.per100?{kcal:i.per100.kcal,p:i.per100.p,f:i.per100.f,c:i.per100.c}:null}))}));
   const week={};for(const [k,list] of Object.entries(S.plan.week||{})){if(/^[0-6]-[bld]$/.test(k)&&Array.isArray(list))week[k]=list.map(e=>({rid:e.rid,servings:e.servings}));}
-  return{recipes,plan:{people:S.plan.people||1,week},appliedProposals:mikeAppliedIDs()};
+  const pending=listItems().filter(i=>!S.plan.checks[i.key]).map(i=>({name:i.name,category:i.cat,needed:{quantity:i.f==="по вкусу"||i.f==="none"?null:i.v,unit:i.f==="mass"?"г":i.f==="vol"?"мл":i.f},purchaseText:buyText(i).replace(/\u00a0/g," "),...(i.pack?{packCount:i.n,packSize:i.size,packUnit:i.f==="mass"?"г":i.f==="vol"?"мл":i.f}: {})}));
+  return{recipes,plan:{people:S.plan.people||1,week},appliedProposals:mikeAppliedIDs(),shoppingList:pending};
 }
 function mikeDevice(){let id=lsGet("kz-mike-device");if(!id){id=crypto.randomUUID();lsSet("kz-mike-device",id)}return id}
 async function mikeConnect(){
@@ -2343,7 +2344,7 @@ async function mikeStart(repo,token,remember,automatic){
   try{
     await mikeCheckPrivate();const r=await mikeRead("owner-state.json");
     if(r.value.app!=="korzina-owner"||r.value.v!==1)throw Error("Репозиторий не подготовлен для меню.");
-    MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan,appliedProposals:r.value.appliedProposals||[]}):"";lsSet("kz-mike-repo",repo);MIKE.connected=true;
+    MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared&&Array.isArray(r.value.shoppingList)?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan,appliedProposals:r.value.appliedProposals||[],shoppingList:r.value.shoppingList}):"";lsSet("kz-mike-repo",repo);MIKE.connected=true;
     MIKE.msg=MIKE.shared?"Коллекция подключена.":"Подключено. Нажмите «Синхронизировать мою коллекцию», даже если рецептов пока нет.";
     if(!automatic){
       try{
