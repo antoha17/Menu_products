@@ -2235,7 +2235,7 @@ document.body.addEventListener("input",e=>{
 document.body.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.id==="exItem")app.querySelector('[data-a="addExtra"]').click();if(e.key==="Enter"&&e.target.id==="pickQ")e.target.blur();if(e.key==="Enter"&&e.target.id==="webQ"&&UI.busy!=="web"){e.target.blur();webSearch(false)}});
 
 /* ---------- Private menu exchange (GitHub Contents API) ---------- */
-const MIKE={token:"",repo:"",busy:false,proposal:null,sha:null,last:"",shared:false,msg:"",timer:null};
+const MIKE={token:"",repo:"",connected:false,busy:false,remembered:false,proposal:null,sha:null,last:"",shared:false,msg:"",timer:null};
 const MIKE_API="https://api.github.com/repos/";
 const mikeRepoOK=s=>/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(s)&&!s.endsWith("/.")&&!s.endsWith("/..");
 const mikeString=(s,n=200)=>typeof s==="string"?s.trim().slice(0,n):"";
@@ -2247,36 +2247,87 @@ async function mikeRequest(path="",options={}){
   if(!MIKE.token||!mikeRepoOK(MIKE.repo))throw Error("Сначала подключите закрытое хранилище.");
   const [owner,repo]=MIKE.repo.split("/");
   const url=MIKE_API+encodeURIComponent(owner)+"/"+encodeURIComponent(repo)+path;
-  const response=await fetch(url,{method:options.method||"GET",headers:{Accept:"application/vnd.github+json",Authorization:"Bearer "+MIKE.token,"X-GitHub-Api-Version":"2022-11-28",...(options.body?{"Content-Type":"application/json"}:{})},...(options.body?{body:JSON.stringify(options.body)}:{}),cache:"no-store",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer",signal:AbortSignal.timeout(20000)});
+  const response=await fetch(url,{method:options.method||"GET",headers:{Accept:"application/vnd.github+json",Authorization:"Bearer "+MIKE.token,"X-GitHub-Api-Version":"2022-11-28",...(options.body?{"Content-Type":"application/json"}:{})},...(options.body?{body:JSON.stringify(options.body)}:{}),cache:"no-store",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer",signal:typeof AbortSignal.timeout==="function"?AbortSignal.timeout(20000):undefined});
   if(!response.ok)throw Error(response.status===401||response.status===403||response.status===404?"Нет доступа. Проверьте разрешения ключа и приватность репозитория.":response.status===409||response.status===422?"Данные изменились. Обновите подключение, ничего не было перезаписано.":"GitHub временно недоступен ("+response.status+").");
   return response.json();
 }
 async function mikeCheckPrivate(){const r=await mikeRequest();if(r.private!==true||r.visibility!=="private"||r.full_name.toLowerCase()!==MIKE.repo.toLowerCase())throw Error("Синхронизация разрешена только с проверенным закрытым репозиторием (Private).");}
 async function mikeRead(path){const r=await mikeRequest("/contents/"+path);if(r.type!=="file"||r.encoding!=="base64"||!r.sha||typeof r.content!=="string"||r.size>700000)throw Error("Неподдерживаемый файл синхронизации.");return{sha:r.sha,value:JSON.parse(mikeDecode(r.content))}}
+
+/* Optional local credential vault. No token or key is exported or committed. */
+function mikeVaultDB(){return new Promise((resolve,reject)=>{
+  if(!window.indexedDB||!window.crypto?.subtle){reject(Error("На этом устройстве недоступно защищённое локальное хранилище."));return}
+  const r=indexedDB.open("korzina-mike-vault",1);
+  r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains("credentials"))r.result.createObjectStore("credentials")};
+  r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(Error("Не удалось открыть локальное хранилище."));r.onblocked=()=>reject(Error("Закройте другие окна приложения и повторите."));
+})}
+async function mikeVaultOp(mode,value){
+  const db=await mikeVaultDB();try{return await new Promise((resolve,reject)=>{
+    const tx=db.transaction("credentials",mode==="get"?"readonly":"readwrite"),os=tx.objectStore("credentials");
+    const req=mode==="get"?os.get("access"):mode==="put"?os.put(value,"access"):os.delete("access");
+    let result;req.onsuccess=()=>{result=req.result};tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(Error("Не удалось изменить локальное хранилище."));tx.onabort=()=>reject(Error("Операция локального хранилища прервана."));
+  })}finally{db.close()}
+}
+const mikeAAD=repo=>new TextEncoder().encode("korzina-mike-vault-v1:"+repo.toLowerCase());
+async function mikeVaultSave(repo,token){
+  const key=await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:mikeAAD(repo)},key,new TextEncoder().encode(token));
+  await mikeVaultOp("put",{v:1,repo,key,iv,ciphertext});
+}
+async function mikeVaultLoad(){
+  const v=await mikeVaultOp("get");if(!v)return null;
+  if(v.v!==1||!mikeRepoOK(v.repo)||!v.key||!v.iv||!v.ciphertext)throw Error("Запомненный ключ повреждён.");
+  const token=new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:v.iv,additionalData:mikeAAD(v.repo)},v.key,v.ciphertext));
+  if(!/^github_pat_[A-Za-z0-9_]+$/.test(token))throw Error("Запомненный ключ недействителен.");
+  return{repo:v.repo,token};
+}
+function mikeDefaultRepo(){return lsGet("kz-mike-repo")||(/\.github\.io$/i.test(location.hostname)?location.hostname.replace(/\.github\.io$/i,"")+"/Menu_products_private":"")}
+function mikeRender(){if((UI.tab==="settings"||UI.tab==="week")&&!UI.editor&&!UI.sheet)render()}
+async function mikeResume(){
+  try{const info=await mikeVaultLoad();if(!info||MIKE.busy||MIKE.connected)return;MIKE.remembered=true;await mikeStart(info.repo,info.token,true,true)}catch(e){/* Private browsing/storage denial never blocks local app. */}
+}
+
 function mikeSettings(){
-  const active=!!MIKE.token,disabled=MIKE.busy?" disabled":"",repo=lsGet("kz-mike-repo")||"";
-  return '<div class="gtitle">Майк · личное меню</div><div class="group"><div class="ginner">'+
-    '<p class="muted small">Рецепты и меню обмениваются через отдельный закрытый GitHub-репозиторий. Ключ не сохраняется приложением и не отправляется в чат. Вводится при новом запуске.</p>'+
-    (active?'<p class="small"><b>Подключено к закрытому хранилищу.</b></p><div class="row"><button class="btn primary" data-a="mikeShare"'+disabled+'>Синхронизировать мою коллекцию</button><button class="btn" data-a="mikeRefresh"'+disabled+'>Проверить меню</button></div><button class="btn ghost" data-a="mikeDisconnect"'+disabled+'>Отключить</button>':
-    '<div class="field"><label for="mikeRepo">Закрытый репозиторий (владелец/название)</label><input id="mikeRepo" type="text" autocapitalize="none" spellcheck="false" value="'+esc(repo)+'" placeholder="owner/private-repository"></div><div class="field"><label for="mikeToken">Ключ GitHub с доступом только к этому репозиторию</label><input id="mikeToken" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Fine-grained token"></div><button class="btn primary" data-a="mikeConnect"'+disabled+'>Подключить</button>')+
-    '<p class="muted small">Публикуются только копия рецептов и план питания. КБЖУ ингредиентов включены; настройки, ключи ИИ, возраст, вес и покупки не передаются. Новое меню от Майка сначала показывается для просмотра: вашу коллекцию оно не удаляет.</p>'+
-    '<div class="status" role="status">'+esc(MIKE.msg)+'</div></div></div>';
+  const active=MIKE.connected,disabled=MIKE.busy?" disabled":"",repo=MIKE.repo||mikeDefaultRepo();
+  const status='<div class="status'+(MIKE.msg&&(!active&&!MIKE.busy)?" err":"")+'" role="status" style="margin:8px 0">'+esc(MIKE.msg||"Не подключено.")+'</div>';
+  return '<div class="gtitle">Майк · личное меню</div><div class="group"><div class="ginner">'+status+
+    (active?'<p class="small"><b>Подключено к закрытому хранилищу.</b>'+(MIKE.remembered?' Ключ запомнен на этом устройстве.':'')+'</p><div class="row"><button class="btn primary" data-a="mikeShare"'+disabled+'>Синхронизировать мою коллекцию</button><button class="btn" data-a="mikeRefresh"'+disabled+'>Проверить меню</button></div><button class="btn ghost" data-a="mikeDisconnect"'+disabled+'>Отключить и удалить ключ</button>':
+    MIKE.busy?'<p class="small">Подключаюсь к GitHub…</p>':
+    '<div class="field"><label for="mikeRepo">Закрытый репозиторий</label><input id="mikeRepo" type="text" autocapitalize="none" spellcheck="false" value="'+esc(repo)+'" placeholder="owner/private-repository"><p class="muted small">Без точки и слеша в конце.</p></div><div class="field"><label for="mikeToken">Ключ GitHub с доступом только к этому репозиторию</label><input id="mikeToken" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Fine-grained token"></div><label class="row small" style="margin:8px 0"><input id="mikeRemember" type="checkbox"> Запомнить на этом устройстве</label><p class="muted small">Если включить, ключ хранится зашифрованным в локальном хранилище браузера. Используйте на личном устройстве. Ключ можно удалить в любой момент.</p><button class="btn primary" data-a="mikeConnect">Подключить</button>'+(MIKE.remembered?'<button class="btn ghost" data-a="mikeDisconnect">Удалить запомненный ключ</button>':""))+
+    '<p class="muted small">Передаются только копия рецептов и план питания, даже если коллекция пока пуста. Настройки ИИ, возраст, вес и покупки не передаются. Предложение Майка не заменяет меню без вашего выбора.</p></div></div>';
 }
 function mikeSnapshot(){
-  if(isExample)throw Error("Сначала заполните свою коллекцию или начните с чистого листа.");
+  if(isExample)return{recipes:[],plan:{people:1,week:{}}};
   const recipes=S.recipes.map(r=>({id:r.id,name:r.name,servings:r.servings,dish:r.dish||"",source:mikeSource(r.source),meals:(r.meals||[]).filter(m=>["b","l","d"].includes(m)),ingredients:(r.ingredients||[]).map(i=>({name:i.name,qty:i.qty??null,unit:i.unit,cat:i.cat,pantry:!!i.pantry,gpp:i.gpp??null,per100:i.per100?{kcal:i.per100.kcal,p:i.per100.p,f:i.per100.f,c:i.per100.c}:null}))}));
   const week={};for(const [k,list] of Object.entries(S.plan.week||{})){if(/^[0-6]-[bld]$/.test(k)&&Array.isArray(list))week[k]=list.map(e=>({rid:e.rid,servings:e.servings}));}
   return{recipes,plan:{people:S.plan.people||1,week}};
 }
 function mikeDevice(){let id=lsGet("kz-mike-device");if(!id){id=crypto.randomUUID();lsSet("kz-mike-device",id)}return id}
 async function mikeConnect(){
-  const repo=document.getElementById("mikeRepo")?.value.trim()||"",input=document.getElementById("mikeToken"),token=input?.value.trim()||"";
+  if(MIKE.busy)return;
+  const repo=document.getElementById("mikeRepo")?.value.trim().replace(/\/+$/,"")||"",input=document.getElementById("mikeToken"),token=input?.value.trim()||"",remember=!!document.getElementById("mikeRemember")?.checked;
+  if(!mikeRepoOK(repo)||!/^github_pat_[A-Za-z0-9_]+$/.test(token)){MIKE.msg="Проверьте название репозитория и ключ: он должен начинаться с github_pat_.";const status=document.querySelector("#main [role=status]");if(status){status.textContent=MIKE.msg;status.classList.add("err")}else render();return}
   if(input)input.value="";
-  if(!mikeRepoOK(repo)||!/^github_pat_[A-Za-z0-9_]+$/.test(token)){MIKE.msg="Укажите закрытый репозиторий и fine-grained ключ GitHub (не классический).";render();return}
-  MIKE.busy=true;MIKE.repo=repo;MIKE.token=token;MIKE.msg="Проверяю приватность и доступ…";render();
-  try{await mikeCheckPrivate();const r=await mikeRead("owner-state.json");MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan}):"";lsSet("kz-mike-repo",repo);MIKE.msg=MIKE.shared?"Коллекция подключена.":"Доступ проверен. Нажмите «Синхронизировать мою коллекцию», чтобы передать рецепты и меню.";
+  await mikeStart(repo,token,remember,false);
+}
+async function mikeStart(repo,token,remember,automatic){
+  if(MIKE.busy)return;
+  MIKE.busy=true;MIKE.connected=false;MIKE.repo=repo;MIKE.token=token;MIKE.msg="Проверяю доступ к закрытому репозиторию…";mikeRender();
+  try{
+    await mikeCheckPrivate();const r=await mikeRead("owner-state.json");
+    if(r.value.app!=="korzina-owner"||r.value.v!==1)throw Error("Репозиторий не подготовлен для меню.");
+    MIKE.sha=r.sha;MIKE.shared=r.value?.shared===true&&r.value.device===mikeDevice();MIKE.last=MIKE.shared?JSON.stringify({recipes:r.value.recipes,plan:r.value.plan}):"";lsSet("kz-mike-repo",repo);MIKE.connected=true;
+    MIKE.msg=MIKE.shared?"Коллекция подключена.":"Подключено. Нажмите «Синхронизировать мою коллекцию», даже если рецептов пока нет.";
+    if(!automatic){
+      try{
+        if(remember){await mikeVaultSave(repo,token);MIKE.remembered=true}
+        else{await mikeVaultOp("delete");MIKE.remembered=false}
+      }catch(e){MIKE.msg+=" Не удалось запомнить или удалить ключ на этом устройстве."}
+    }
     await mikeRefresh(false);if(MIKE.shared)mikeQueue();
-  }catch(e){MIKE.token="";MIKE.proposal=null;MIKE.shared=false;MIKE.msg=e.message||"Не удалось подключиться."}finally{MIKE.busy=false;render()}
+  }catch(e){MIKE.connected=false;MIKE.token="";MIKE.proposal=null;MIKE.shared=false;MIKE.msg=e.message||"Не удалось подключиться. Проверьте интернет и разрешение ключа."}
+  finally{MIKE.busy=false;mikeRender()}
 }
 async function mikeUpload(explicit=false){
   if(!MIKE.token||MIKE.busy||(!explicit&&!MIKE.shared))return;
@@ -2325,7 +2376,7 @@ async function mikeRefresh(standalone=true){
   finally{if(standalone){MIKE.busy=false;if(UI.tab==="week"||UI.tab==="settings")render()}}
 }
 function mikeBanner(){
-  const p=MIKE.proposal;if(!p||lsGet("kz-mike-applied")===p.id)return !MIKE.token&&lsGet("kz-mike-repo")?'<div class="row" style="margin:8px 0"><button class="btn sm" data-a="mikeSettingsOpen">Подключить Майка и проверить меню</button></div>':"";
+  const p=MIKE.proposal;if(!p||lsGet("kz-mike-applied")===p.id)return !MIKE.connected&&lsGet("kz-mike-repo")?'<div class="row" style="margin:8px 0"><button class="btn sm" data-a="mikeSettingsOpen">Подключить Майка и проверить меню</button></div>':"";
   let d;try{d=mikeBuild(p)}catch{return""}
   const days=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"];
   const details=UI.mikeOpen?'<div class="small" style="margin-top:10px">'+days.map((day,i)=>'<div style="margin:8px 0"><b>'+day+'</b> '+["b","l","d"].flatMap(k=>(d.names[i+"-"+k]||[]).map(n=>esc((MEAL_NAME[k]||k)+": "+n))).join(" · ")+'</div>').join("")+'</div><button class="btn primary" data-a="mikeApply">Заменить меню недели</button><p class="muted small">Рецепты сохранятся. Предыдущее меню останется в резерве.</p>':"";
@@ -2333,19 +2384,20 @@ function mikeBanner(){
 }
 function mikeApply(){
   const p=MIKE.proposal;if(!p||lsGet("kz-mike-applied")===p.id)return;
-  let d;try{d=mikeBuild(p);localStorage.setItem("kz-mike-prev",JSON.stringify({week:S.plan.week,checks:S.plan.checks}));}catch(e){MIKE.msg=e.message||"Не удалось сохранить резервную копию.";render();return}
-  materialize();undoable("Меню Майка применено");
+  let d;try{d=mikeBuild(p);localStorage.setItem("kz-mike-prev",JSON.stringify({week:isExample?{}:S.plan.week,checks:isExample?{}:S.plan.checks}));}catch(e){MIKE.msg=e.message||"Не удалось сохранить резервную копию.";render();return}
+  if(isExample){isExample=false;S.recipes=[];S.plan.week={};S.plan.checks={}}else materialize();undoable("Меню Майка применено");
   for(const r of d.recipes){r.created=Date.now();S.recipes.push(r);saveRecipe(r)}
   S.plan.week=d.week;S.plan.checks={};S.plan.removed={};lsSet("kz-mike-applied",p.id);UI.mikeOpen=false;savePlan();render();
 }
 function mikeRestore(){
   try{const raw=lsGet("kz-mike-prev");if(!raw)return;const p=JSON.parse(raw);if(!p.week||typeof p.week!=="object")return;undoable("Предыдущее меню восстановлено");S.plan.week=p.week;S.plan.checks=p.checks||{};S.plan.removed={};lsSet("kz-mike-applied","");savePlan();render()}catch{MIKE.msg="Не удалось восстановить меню.";render()}
 }
-function mikeDisconnect(){clearTimeout(MIKE.timer);MIKE.token="";MIKE.proposal=null;MIKE.shared=false;MIKE.sha=null;MIKE.last="";MIKE.msg="Отключено. Данные на устройстве не изменены.";render()}
+async function mikeDisconnect(){clearTimeout(MIKE.timer);MIKE.connected=false;MIKE.token="";MIKE.proposal=null;MIKE.shared=false;MIKE.sha=null;MIKE.last="";MIKE.msg="Отключено. Данные на устройстве не изменены.";try{await mikeVaultOp("delete");MIKE.remembered=false}catch(e){MIKE.msg+=" Не удалось удалить сохранённый ключ. Сбросьте данные сайта или отзовите ключ в GitHub."}render()}
 addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh();mikeQueue()}});
 setInterval(()=>{if(document.visibilityState==="visible"&&MIKE.token){mikeRefresh();mikeQueue()}},15*60*1000);
 
 boot();
+mikeResume();
 </script>
 
 <script>if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{}));
